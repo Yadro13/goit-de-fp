@@ -1,13 +1,16 @@
 import argparse
 import os
+from functools import partial
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import UUID, uuid4
 
 from pyspark.sql import SparkSession, functions as F, types as T
 
+from mysql_sink import OUTPUT_TABLE, write_partition
+from stream_contract import GROUP_FIELDS, OUTPUT_TOPIC, SOURCE_TOPIC
 
-SOURCE_TOPIC = "athlete_event_results"
-OUTPUT_TOPIC = "athlete_medal_stats"
-OUTPUT_TABLE = "streaming_avg_stats"
-GROUP_FIELDS = ("sport", "medal", "sex", "country_noc")
+
 EVENT_SCHEMA = T.StructType(
     [
         T.StructField("edition", T.StringType()),
@@ -88,8 +91,31 @@ def read_events(spark, max_offsets):
     )
 
 
-def fan_out(batch_df, batch_id):
-    rows = batch_df.withColumn("batch_id", F.lit(batch_id).cast("long"))
+def checkpoint_identity(location):
+    root = Path(location)
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / ".fp-checkpoint-id"
+    if not marker.exists():
+        with NamedTemporaryFile("w", dir=root, encoding="ascii") as temporary:
+            temporary.write(f"{uuid4()}\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            try:
+                os.link(temporary.name, marker)
+            except FileExistsError:
+                pass
+    return str(UUID(marker.read_text(encoding="ascii").strip()))
+
+
+def fan_out(batch_df, batch_id, *, checkpoint_id, fail_after, fail_batch):
+    rows = (
+        batch_df.withColumn("batch_id", F.lit(batch_id).cast("long"))
+        .withColumn("checkpoint_id", F.lit(checkpoint_id))
+        .withColumn(
+            "update_id",
+            F.sha2(F.to_json(F.struct("checkpoint_id", "batch_id", *GROUP_FIELDS)), 256),
+        )
+    )
     # Етап 6а. Публікую змінені агрегати у вихідний Kafka-топік.
     write_kafka(
         rows.select(
@@ -98,17 +124,19 @@ def fan_out(batch_df, batch_id):
         ),
         OUTPUT_TOPIC,
     )
-    # Етап 6б. Записую ті самі агрегати в окрему таблицю MySQL.
-    (
-        rows.write.format("jdbc").options(**jdbc_options())
-        .option("dbtable", OUTPUT_TABLE)
-        .mode("append")
-        .save()
-    )
+    fail_phase = fail_after if batch_id == fail_batch else None
+    if fail_phase == "kafka":
+        raise RuntimeError(f"Requested failure after kafka in batch {batch_id}")
+
+    # Етап 6б. Записую ті самі агрегати в MySQL з унікальним update_id.
+    rows.foreachPartition(write_partition)
+    if fail_phase == "mysql":
+        raise RuntimeError(f"Requested failure after mysql in batch {batch_id}")
+
     print(f"Batch {batch_id}: Kafka {OUTPUT_TOPIC}, MySQL {OUTPUT_TABLE}", flush=True)
 
 
-def stream_stats(spark, max_offsets, available_now):
+def stream_stats(spark, max_offsets, available_now, fail_after, fail_batch):
     bio = read_bio(spark)
     events = read_events(spark, max_offsets)
 
@@ -128,10 +156,16 @@ def stream_stats(spark, max_offsets, available_now):
         .withColumn("timestamp", F.current_timestamp())
     )
 
+    checkpoint = os.environ["SPARK_CHECKPOINT"]
     writer = (
         stats.writeStream.outputMode("update")
-        .option("checkpointLocation", os.environ["SPARK_CHECKPOINT"])
-        .foreachBatch(fan_out)
+        .option("checkpointLocation", checkpoint)
+        .foreachBatch(partial(
+            fan_out,
+            checkpoint_id=checkpoint_identity(checkpoint),
+            fail_after=fail_after,
+            fail_batch=fail_batch,
+        ))
     )
     if available_now:
         writer = writer.trigger(availableNow=True)
@@ -155,9 +189,13 @@ def main():
     run = commands.add_parser("run", help="Read Kafka and maintain grouped averages")
     run.add_argument("--max-offsets", type=int, default=50_000)
     run.add_argument("--available-now", action="store_true", help="Process the current backlog and stop")
+    run.add_argument("--fail-after", choices=("kafka", "mysql"), help="Inject a failure for the replay experiment")
+    run.add_argument("--fail-batch", type=int, default=0, help="Batch ID for --fail-after")
     args = parser.parse_args()
     if args.command == "run" and args.max_offsets <= 0:
         parser.error("--max-offsets must be positive")
+    if args.command == "run" and args.fail_batch < 0:
+        parser.error("--fail-batch must be non-negative")
 
     spark = SparkSession.builder.appName(f"OlympicStreaming-{args.command}").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
@@ -165,7 +203,7 @@ def main():
         if args.command == "publish":
             publish_events(spark)
         else:
-            stream_stats(spark, args.max_offsets, args.available_now)
+            stream_stats(spark, args.max_offsets, args.available_now, args.fail_after, args.fail_batch)
     finally:
         spark.stop()
 

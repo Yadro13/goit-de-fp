@@ -1,4 +1,4 @@
-name: hometasks-fp
+name: hometasks-fp-dedup
 
 services:
   mysql:
@@ -14,7 +14,7 @@ services:
       - ./streaming/stage_csv.sh:/docker-entrypoint-initdb.d/00-stage-csv.sh:ro
       - ./streaming/init.sql:/docker-entrypoint-initdb.d/01-streaming.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --host=127.0.0.1 --user=olympics olympic_dataset --execute='SELECT 1 FROM streaming_avg_stats LIMIT 0'"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --host=127.0.0.1 --user=olympics olympic_dataset --execute='SELECT update_id FROM streaming_avg_stats LIMIT 0'"]
       interval: 4s
       timeout: 4s
       retries: 75
@@ -43,14 +43,19 @@ services:
       retries: 40
 
   spark:
-    image: apache/spark:4.2.1-java21-python3
+    image: hometasks-fp-streaming:4.2.1-dedup
+    build: ./streaming
     profiles: ["jobs"]
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       MYSQL_URL: jdbc:mysql://mysql:3306/olympic_dataset?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      MYSQL_HOST: mysql
+      MYSQL_DATABASE: olympic_dataset
       MYSQL_USER: olympics
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 streaming/setup_env.py first}
       SPARK_CHECKPOINT: /opt/spark/work-dir/athlete_medal_stats
+      KAFKA_CONSUMER_DB: /opt/spark/work-dir/applied-updates.sqlite
+      PYTHONPATH: /app
     depends_on:
       mysql:
         condition: service_healthy

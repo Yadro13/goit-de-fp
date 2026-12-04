@@ -15,7 +15,7 @@
 
 Поле `country_noc` є в обох джерелах. Звірив їх за `athlete_id` й отримав **4 547 рядків виступів**, де коди різняться. У завданні йдеться про країну атлета, тому після об’єднання агрегую за `athlete_bio.country_noc`. У вхідному повідомленні Kafka зберігаю також оригінальний `country_noc` із таблиці результатів. [Біографії](https://ftp.goit.study/neoversity/athlete_bio.csv) · [Результати виступів](https://ftp.goit.study/neoversity/athlete_event_results.csv)
 
-### Що вийшло
+### Початковий прогін
 
 У MySQL завантажив **155 861 біографію** та **316 834 результати виступів**. У вхідному Kafka-топіку отримав по повідомленню на кожен виступ. Spark обробив їх за **7 мікробатчів**. Після перевірки зросту, ваги та об’єднання з біографіями у підрахунок потрапило **226 887 рядків виступів**.
 
@@ -27,16 +27,37 @@
 
 ![MySQL · підсумкові значення у streaming_avg_stats](screenshots/streaming/02-mysql.png)
 
-### Що буде при повторі мікробатчу
+### Як відновлююся після повтору мікробатчу
 
-Зараз у `foreachBatch` спочатку пишу в Kafka, потім у MySQL. Якщо Kafka вже підтвердила запис, а MySQL повернув помилку, після перезапуску з тим самим checkpoint Spark може повторно виконати цей мікробатч. Якщо повтор вдасться, MySQL отримає пропущені рядки, а в Kafka частина повідомлень може з’явитися вдруге. Якщо MySQL встиг записати частину рядків до збою, вони теж можуть дублюватися. [Spark · foreachBatch](https://spark.apache.org/docs/4.2.1/streaming/apis-on-dataframes-and-datasets.html#foreachbatch)
+У `foreachBatch` спочатку пишу в Kafka, потім у MySQL. Якщо процес упаде між цими записами або перед тим, як Spark зафіксує виконання батчу, він може повторити мікробатч із тим самим `batch_id`. Обидва записи залишаються окремими операціями. [Spark · foreachBatch](https://spark.apache.org/docs/4.2.1/streaming/apis-on-dataframes-and-datasets.html#foreachbatch)
 
-Для дедуплікації я б використав комбінацію **ключ групи + `batch_id`**. Одну й ту саму групу Spark може оновити в батчах 3 і 6, і обидва оновлення потрібні для історії. А повтор тієї самої групи з батчу 6 — це повторна доставка. Ключ групи тут складається з `sport`, `medal`, `sex` і `country_noc`.
+Кожне оновлення має `update_id`. Обчислюю його як SHA-256 від ID checkpoint, `batch_id` і чотирьох полів групи. ID зберігаю у файлі в checkpoint. Тому під час повтору тієї самої групи в тому самому батчі ідентифікатор зберігається, а в наступному батчі група отримає новий. Для повтору використовую той самий checkpoint, код розрахунку й довідник біографій.
 
-- **MySQL.** Додав би унікальний індекс за цією комбінацією і робив би upsert, щоб повтор оновив наявний рядок без створення другого.
-- **Kafka.** Передавав би той самий ідентифікатор оновлення. Consumer зберігав би оброблені ідентифікатори між перезапусками, щоб пропускати повтори. Kafka може зберігати кілька повідомлень з одним ключем. [Spark · запис у Kafka](https://spark.apache.org/docs/4.2.1/streaming/structured-streaming-kafka-integration.html#writing-data-to-kafka)
+- **MySQL.** `update_id` має унікальний індекс. Записую оновлення через `INSERT ... ON DUPLICATE KEY UPDATE`. При повторі зберігається перший рядок для цього ID. [Код запису](streaming/mysql_sink.py)
+- **Kafka.** Залишаю ключ групи, а `update_id` додаю до JSON. Consumer зберігає результат у SQLite з первинним ключем `update_id` і підтверджує офсети після коміту SQLite. Після перезапуску використовує той самий файл і групу. У Kafka повторні повідомлення залишаються, а в SQLite кожне оновлення застосовується один раз. [Код consumer](streaming/consume_updates.py) · [Spark · запис у Kafka](https://spark.apache.org/docs/4.2.1/streaming/structured-streaming-kafka-integration.html#writing-data-to-kafka)
 
-Якщо кілька прогонів із різними checkpoint пишуть у ті самі місця, до ключа додав би окремий ID для кожного checkpoint. Нумерація `batch_id` у них може збігатися. Така дедуплікація захищає від подвійної обробки в кожному приймачі. Між двома записами все одно може бути проміжок, коли оновлення вже є в Kafka, а в MySQL ще немає.
+#### Як відтворюю збій
+
+На свіжому стенді `hometasks-fp-dedup` публікую вхідні події один раз. Для ще одного чистого експерименту задаю нове `COMPOSE_PROJECT_NAME` перед підготовкою MySQL і топіків з розділу нижче. Перший запуск зупиняю після Kafka, щоб consumer встиг зберегти ці повідомлення. Другий зупиняю після MySQL, щоб перевірити повтор уже записаних у MySQL рядків. Третій запускаю з тим самим checkpoint без примусової помилки. Обидві команди з `--fail-after` мають завершитися помилкою в батчі 0.
+
+~~~bash
+docker compose run --rm spark /app/pipeline.py publish
+docker compose run --rm spark /app/pipeline.py run --available-now --fail-after kafka
+docker compose run --rm --entrypoint python3 spark /app/consume_updates.py --idle-timeout 18
+docker compose run --rm spark /app/pipeline.py run --available-now --fail-after mysql
+docker compose run --rm spark /app/pipeline.py run --available-now
+docker compose run --rm --entrypoint python3 spark /app/consume_updates.py --idle-timeout 18
+~~~
+
+У прогоні на тих самих **316 834 подіях** батч 0 дав 2 569 оновлень.
+
+| Коли перевірив | Повідомлень у Kafka | Рядків у MySQL |
+| --- | ---: | ---: |
+| Після збою одразу за записом у Kafka | 2 569 | 0 |
+| Після повтору й збою одразу за записом у MySQL | 5 138 | 2 569 |
+| Після завершення повторного прогону | 17 511 | 12 373 |
+
+Після перезапуску consumer пропустив **5 138 повторів** і зберіг у SQLite **12 373 унікальні оновлення**. Звірив значення за кожним `update_id` у Kafka, MySQL та SQLite. Підсумкові середні й кількість виступів для всіх **10 905 груп** збіглися з контрольним розрахунком із CSV.
 
 ### Як запустити
 
@@ -50,6 +71,7 @@ for table in athlete_bio athlete_event_results; do
   curl -fsSL "https://ftp.goit.study/neoversity/$table.csv" -o "data/$table.csv"
 done
 python3 streaming/setup_env.py
+docker compose build spark
 docker compose up -d --wait mysql kafka
 for topic in athlete_event_results athlete_medal_stats; do
   docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh \
@@ -63,6 +85,12 @@ MySQL завантажує CSV під час першої ініціалізац
 ~~~bash
 docker compose run --rm spark /app/pipeline.py publish
 docker compose run --rm spark /app/pipeline.py run --available-now
+~~~
+
+Щоб застосовувати оновлення з Kafka й зберігати стан між запусками, запускаю consumer окремо.
+
+~~~bash
+docker compose run --rm --entrypoint python3 spark /app/consume_updates.py
 ~~~
 
 Для звичайного стримінгу запускаю `run` без `--available-now`. Spark продовжує читати Kafka, а між запусками зберігає офсети й стан агрегатів у checkpoint. Команда `publish` щоразу надсилає весь набір, тому її повтор додає ще одну копію виступів у вхідний потік.

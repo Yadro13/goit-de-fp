@@ -46,6 +46,8 @@ SET medal = NULLIF(@medal, '');
 
 CREATE TABLE streaming_avg_stats (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    update_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE,
+    checkpoint_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     sport VARCHAR(64) NOT NULL,
     medal VARCHAR(16) NOT NULL,
     sex VARCHAR(16) NOT NULL,
@@ -55,5 +57,5 @@ CREATE TABLE streaming_avg_stats (
     event_count BIGINT NOT NULL,
     timestamp DATETIME(3) NOT NULL,
     batch_id BIGINT NOT NULL,
-    INDEX (batch_id)
+    INDEX (checkpoint_id, batch_id)
 ) DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_0900_as_cs;
