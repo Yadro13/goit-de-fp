@@ -1,0 +1,82 @@
+name: hometasks-fp
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: olympic_dataset
+      MYSQL_USER: olympics
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 streaming/setup_env.py first}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Run python3 streaming/setup_env.py first}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./data:/fp-input:ro
+      - ./streaming/stage_csv.sh:/docker-entrypoint-initdb.d/00-stage-csv.sh:ro
+      - ./streaming/init.sql:/docker-entrypoint-initdb.d/01-streaming.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysql --host=127.0.0.1 --user=olympics olympic_dataset --execute='SELECT 1 FROM streaming_avg_stats LIMIT 0'"]
+      interval: 4s
+      timeout: 4s
+      retries: 75
+
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/9092"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  spark:
+    image: apache/spark:4.2.1-java21-python3
+    profiles: ["jobs"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      MYSQL_URL: jdbc:mysql://mysql:3306/olympic_dataset?sslMode=DISABLED&allowPublicKeyRetrieval=true
+      MYSQL_USER: olympics
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Run python3 streaming/setup_env.py first}
+      SPARK_CHECKPOINT: /opt/spark/work-dir/athlete_medal_stats
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./streaming:/app:ro
+      - spark-state:/opt/spark/work-dir
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 2g
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.13:4.2.1,com.mysql:mysql-connector-j:8.0.32
+      - --conf
+      - spark.jars.ivy=/opt/spark/work-dir/ivy
+      - --conf
+      - spark.jars.ivySettings=/app/ivysettings.xml
+      - --conf
+      - spark.sql.shuffle.partitions=4
+      - --conf
+      - spark.sql.session.timeZone=UTC
+
+volumes:
+  mysql-data:
+  kafka-data:
+  spark-state:

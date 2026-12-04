@@ -1,0 +1,49 @@
+name: hometasks-fp-batch
+
+services:
+  metadata:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${BATCH_POSTGRES_PASSWORD:?Run python3 batch/setup_env.py first}
+    volumes:
+      - metadata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 4s
+      timeout: 4s
+      retries: 40
+
+  airflow:
+    image: hometasks-fp-batch-airflow:3.4.0-spark4.2.1
+    build: ./batch
+    command: standalone
+    depends_on:
+      metadata:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__PARALLELISM: "2"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+      AIRFLOW__CORE__FERNET_KEY: ${BATCH_FERNET_KEY:?Run python3 batch/setup_env.py first}
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${BATCH_POSTGRES_PASSWORD}@metadata:5432/airflow
+      AIRFLOW__SCHEDULER__SCHEDULER_HEARTBEAT_SEC: "2"
+      AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type":"spark","host":"local[2]","extra":{"deploy-mode":"client"}}'
+      BATCH_LAKE_ROOT: /opt/airflow/lake
+      PYSPARK_PYTHON: python3
+      SPARK_LOCAL_IP: 127.0.0.1
+    ports:
+      - "127.0.0.1:18708:8080"
+    volumes:
+      - ./batch/dags:/opt/airflow/dags:ro
+      - ./batch/jobs:/opt/airflow/jobs:ro
+      - lake:/opt/airflow/lake
+      - airflow-logs:/opt/airflow/logs
+
+volumes:
+  metadata:
+  lake:
+  airflow-logs:

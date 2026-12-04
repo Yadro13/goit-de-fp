@@ -1,0 +1,5 @@
+.env
+/data/
+/.playwright-cli/
+/ФП_*.zip
+__pycache__/
